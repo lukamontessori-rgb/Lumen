@@ -134,8 +134,10 @@ class FakeEngine {
   /* Like WebLLM: the output of the last request, as the engine keeps it (with the empty thinking block when thinking was off). */
   async getMessage() { return this.out || ''; }
   async _create(req) {
-    if (!this.loaded) throw new Error('Model not loaded before calling chatCompletion');
     const t = T();
+    // tests: the browser reset the graphics chip; WebLLM then drops the model by itself and the worker answers with this text (dropModel: number of requests that fail)
+    if (t.dropModel > 0 && req.max_tokens !== 1) { t.dropModel--; this.loaded = null; t.dropped = (t.dropped || 0) + 1; }
+    if (!this.loaded) throw 'ModelNotLoadedError: Model not loaded before trying to complete ChatCompletionRequest. Please ensure you have called MLCEngine.reload(model) to load the model before initiating APIs, or initialize your engine using CreateMLCEngine() with a valid model configuration.';
     (t.requests ||= []).push(req);
     // WebLLM keeps the chat it last answered (all messages, plus its own output). If the new request is that chat plus one
     // new user message, only the new message is read (the "KV cache" is reused); otherwise everything is read again.

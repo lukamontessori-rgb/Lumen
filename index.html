@@ -2206,7 +2206,7 @@ const Brain = {
     await ending;
     if (this.state === 'idle') { try { await this.load(key); } catch {} }   // unless a load was started meanwhile (for example by “Try again”)
   },
-  needsRecover(e) { return !!e?.hung || /device.*lost|context.*lost/i.test(String(e?.message || e || '')); },
+  needsRecover(e) { return !!e?.hung || /device.*lost|context.*lost/i.test(String(e?.message || e || '')) || NOT_LOADED_RE.test(String(e?.message || e || '')); },
 
   load(key = S.model, waited = false) {
     if (this.state === 'unsupported') return Promise.reject(new Error(this.unsupportedWhy));
@@ -2419,11 +2419,27 @@ const Brain = {
     }
   },
 
-  /* Generations run one at a time, in order. */
+  /* Generations run one at a time, in order.
+     If the graphics chip was reset (WebLLM then drops the model by itself and every request fails with "Model not loaded"),
+     Lumen loads the saved model again and asks once more, as long as no word of the answer was shown yet. */
   generate(opts) {
-    const job = this.queue.then(() => this._generate(opts));
+    const job = this.queue.then(() => this._generate(opts)).catch(async e => {
+      if (opts._retried || opts.max_tokens === 1 || !this.needsRecover(e) || e?.hung || e?.shown) throw e;
+      this.note('the engine lost its model: loading it again and asking once more');
+      try { await this.recover(); } catch {}
+      if (this.state !== 'ready') throw e;
+      return this._generate({ ...opts, _retried: true });
+    });
     this.queue = job.catch(() => {});
     return job;
+  },
+  /* The graphics chip was reset twice in 15 minutes: use the next smaller memory size, which needs less graphics memory. */
+  stepDownAfterLoss() {
+    if ((this.lostAt || []).length < 2 || phoneSafe()) return;
+    const order = ['max', 'large', 'standard', 'small'], i = order.indexOf(S.ctxSize);
+    if (i < 0 || i >= order.length - 1) return;
+    S.ctxSize = order[i + 1]; saveSettings(); this.lostAt = [];
+    toast(`The graphics chip was reset twice, so Lumen lowered the memory size to “${S.ctxSize}” (${ctxTarget(this.model(this.loadedKey || S.model)) / 1024}K). It needs less graphics memory. You can change it in Settings.`, null, 10000);
   },
   async _generate({ messages, think, temperature, top_p, presence_penalty = 1.5, max_tokens, onDelta, json, seed, tag }) {
     if (!this.engine || this.state !== 'ready') throw new Error('The AI model is not ready yet.');
@@ -2458,6 +2474,7 @@ const Brain = {
         if (step.done) break;
         wd.last = Date.now(); wd.first = false;
         const chunk = step.value;
+        if (chunk.choices?.[0]?.delta?.content) wd.text = true;
         const choice = chunk.choices?.[0];
         const d = choice?.delta?.content || '';
         if (d) { text += d; onDelta?.(d, text); }
@@ -2471,9 +2488,14 @@ const Brain = {
       this.lastConv = { key: this.loadedKey, tag: tag || null, messages: messages.map(m => ({ role: m.role, content: m.content })), reply };
       if (max_tokens !== 1) try { Usage.addCall({ model: this.loadedKey, usage, text, messages, ms: performance.now() - t0, lab: typeof Lab !== 'undefined' && !!Lab.isBusy?.() }); } catch {}   // counted on this computer only (the 1-token warm-up after loading
       return { text, usage, finish };
-    } catch (e) {
+    } catch (err) {
+      const e = typeof err === 'string' ? new Error(err) : err;   // the background worker sends its errors back as plain text
       if (e?.hung) { try { this.engine?.interruptGenerate?.(); } catch {} }   // not waited for: a frozen engine would never answer
-      if (this.needsRecover(e)) this.recover().catch(() => {});   // load the saved model again, by itself
+      if (this.needsRecover(e)) {
+        if (e && typeof e === 'object') try { e.shown = !!wd.text; } catch {}
+        if (!e?.hung) { this.lostAt = [...(this.lostAt || []).filter(t => Date.now() - t < 9e5), Date.now()]; this.stepDownAfterLoss(); }
+        this.recover().catch(() => {});   // load the saved model again, by itself (with the smaller memory size, if it was just lowered)
+      }
       throw e;
     } finally { clearInterval(timer); this.busy = false; Guard.leave(); }
   },
@@ -2777,6 +2799,9 @@ const ModelFiles = (() => {
 
 function isNetworkError(e) { return !!e?.network || /failed to fetch|networkerror|network error|load failed|err_internet|offline|stalled \(no data/i.test(String(e?.message || e)); }
 const BROKEN_FILES_RE = /exceeds shard size|Tensor-cache record|shard size|checksum|corrupt|unexpected end of|Unexpected EOF/i;
+/* WebLLM drops the model by itself when the browser resets the graphics chip (sleep, memory full, a driver hiccup);
+   after that, every request fails with one of these messages. */
+const NOT_LOADED_RE = /ModelNotLoadedError|Model not loaded before trying|is not loaded with a model/i;
 function friendlyError(e) {
   const msg = String(e?.message || e || 'Unknown error');
   if (e?.offlineMode || (S.offline && (isNetworkError(e) || /Offline mode|fetch/i.test(msg)))) return 'Offline mode is on, so Lumen sends and downloads nothing. To download the model, turn Offline mode off (the sliders button next to +), then press “Try again”.';
@@ -2792,6 +2817,7 @@ function friendlyError(e) {
   if (e?.status === 404) return 'The model files were not found on the server (Hugging Face). The model may have moved. Pick another model in Settings → Model, or update Lumen.';
   if (/context ?window|ContextWindowSizeExceeded|prompt.*(too long|exceed)/i.test(msg)) return 'This message is too long for the model to read at once. Shorten it, or start a new chat.';
   if (/quota|storage|space/i.test(msg)) return 'There is not enough free storage for the model in this browser. Free some disk space, or pick a smaller model.';
+  if (NOT_LOADED_RE.test(msg)) return 'The graphics chip was reset by the browser (this can happen when the screen sleeps, the computer wakes up, or the memory is full), and the model was dropped from it. Lumen is loading it again from the saved files, which takes a few seconds and downloads nothing. Press “Try again” in a moment. If it keeps happening, close other tabs or choose a smaller memory size in Settings.';
   if (/device.*lost|context.*lost/i.test(msg)) return 'The graphics chip was reset by the browser (this can happen when the screen sleeps or the memory is full). Lumen is loading the model again from the saved files. Press “Try again” in a moment.';
   if (/device.*lost|out of memory|oom|allocation|createbuffer|GPUOutOfMemory/i.test(msg)) return 'Your graphics chip ran out of memory. Close other tabs and apps, then try again, or pick a smaller model.';
   if (/shader-f16|feature/i.test(msg)) return 'This graphics chip is missing a feature the model needs. Try the 0.8B model or update your browser.';

@@ -17,7 +17,7 @@ const { chromium } = await loadPlaywright();
 const only = process.argv.slice(2).filter(a => !a.startsWith('-'));
 const server = await startServer({ fake: true });
 const BASE = server.url;
-const browser = await chromium.launch({ executablePath: process.env.CHROME || (await import('node:fs')).existsSync('/opt/pw-browsers/chromium') ? '/opt/pw-browsers/chromium' : undefined, args: ['--no-sandbox'] }).catch(() => chromium.launch({ args: ['--no-sandbox'] }));
+const browser = await chromium.launch({ executablePath: process.env.CHROME || ((await import('node:fs')).existsSync('/opt/pw-browsers/chromium') ? '/opt/pw-browsers/chromium' : undefined), args: ['--no-sandbox'] }).catch(() => chromium.launch({ args: ['--no-sandbox'] }));
 
 /* ---------- the pretend model files on "Hugging Face" ---------- */
 const MB = 1024 * 1024;
@@ -479,6 +479,36 @@ test('crash guard: a model that stopped the page twice while loading is not star
   eq(await L(page, () => window.__lumen.Brain.state), 'idle', 'not started by itself');
   assert(/did not start it by itself/.test(await page.textContent('body')), 'explained');
   eq(errors, [], 'errors');
+});
+
+test('engine: a model dropped by a graphics-chip reset is loaded again and the question answered', async () => {
+  const { page, errors } = await open();
+  await download(page);
+  const loads0 = await L(page, () => window.__fakeLLM.loads);
+  await L(page, () => { window.__fakeLLM.dropModel = 1; });
+  const m = await ask(page, 'hello');
+  eq(await L(page, () => window.__fakeLLM.dropped), 1, 'the model was dropped once');
+  eq(m.state, 'done', 'answered anyway: ' + (m.error || ''));
+  assert(m.content.length > 3, 'answer text');
+  assert(await L(page, () => window.__fakeLLM.loads) > loads0, 'loaded again from the saved files');
+  eq(await L(page, () => window.__lumen.Brain.state), 'ready', 'ready');
+  eq(await L(page, () => window.__lumen.S.ctxSize), 'large', 'one reset does not change the memory size');
+  eq(errors, [], 'errors');
+});
+test('engine: two resets in a row give a clear message, a smaller memory size, and the next question works', async () => {
+  const { page } = await open();
+  await download(page);
+  await L(page, () => { window.__fakeLLM.dropModel = 2; });
+  const m = await ask(page, 'hello');
+  eq(m.state, 'error', 'error after the second drop');
+  assert(/graphics chip was reset/.test(m.error) && !/ModelNotLoadedError/.test(m.error), 'friendly text: ' + m.error);
+  await until(page, () => window.__lumen.Brain.state === 'ready');
+  eq(await L(page, () => window.__lumen.S.ctxSize), 'standard', 'memory size lowered one step');
+  eq(await L(page, () => window.__lumen.Brain.ctx), await L(page, () => window.__lumen.Brain.model('Qwen3.5-2B').ctxSizes.standard), 'loaded with the smaller size');
+  await page.click('.error-box button:has-text("Try again")');
+  await until(page, () => { const A = window.__lumen.App, c = A.chats.find(x => x.id === A.currentId); return !A.run && c.messages[c.messages.length - 1].state === 'done'; }, null, 30000);
+  const m2 = await ask(page, 'What is photosynthesis?');
+  eq(m2.state, 'done', 'next question works');
 });
 
 /* ===================== new in version 18 ===================== */
